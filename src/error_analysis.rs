@@ -34,6 +34,9 @@ impl ErrorAnalysis {
 
     /// L1 error norm.
     pub fn l1_error(numerical: &[f64], exact: &[f64], dx: f64) -> f64 {
+        if numerical.len() != exact.len() {
+            return f64::NAN;
+        }
         let sum: f64 = numerical
             .iter()
             .zip(exact.iter())
@@ -72,8 +75,7 @@ impl ErrorAnalysis {
             return f64::NAN;
         }
 
-        let slope = (n * sum_lhle - sum_lh * sum_le) / denom;
-        slope.abs()
+        (n * sum_lhle - sum_lh * sum_le) / denom
     }
 
     /// Verify that convergence order is at least `expected_order` within `tolerance`.

@@ -291,3 +291,13 @@ fn poisson_does_not_call_bad_input_converged() {
     );
     assert!((s.jacobi_spectral_radius() - rho).abs() < 1e-12);
 }
+
+#[test]
+fn error_measures_do_not_flatter() {
+    use finite_difference_pde::ErrorAnalysis as E;
+    // Different lengths cannot be compared.
+    assert!(E::l1_error(&[], &[1.0], 0.1).is_nan());
+    // Error that grows as h shrinks has a negative order.
+    let order = E::convergence_order_regression(&[(0.1, 0.01), (0.05, 0.04), (0.025, 0.16)]);
+    assert!((order + 2.0).abs() < 1e-12, "{order}");
+}

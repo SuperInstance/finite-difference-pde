@@ -11,6 +11,8 @@ Breaking: solvers return `Result<_, PdeError>`.
 - Wave solutions hold n_steps + 1 states.
 - `jacobi_spectral_radius` and `optimal_sor_omega` use the right angle and weights.
 - Convergence study L2 error is a root mean square, so the observed order is right.
+- `convergence_order_regression` keeps the sign, so growing error is not reported as convergence.
+- `l1_error` is NaN for slices of different lengths.
 - Bad input no longer panics, and a NaN no longer counts as converged.
 - `HeatMethod`, `WaveMethod`, `PoissonMethod`, `PoissonResult` are exported at the root.
 - Licence field is MIT, matching the LICENSE file.
