@@ -1,5 +1,8 @@
 //! Boundary conditions for PDE solvers.
 
+// Stencils read neighbours, so indices are clearer than iterators.
+#![allow(clippy::needless_range_loop)]
+
 use serde::{Deserialize, Serialize};
 
 /// Boundary condition types.
@@ -7,9 +10,11 @@ use serde::{Deserialize, Serialize};
 pub enum BoundaryCondition {
     /// Fixed value: u = value at boundary
     Dirichlet(f64),
-    /// Fixed derivative: du/dn = value at boundary
+    /// Fixed derivative du/dx (du/dy on y sides) at the boundary: the derivative
+    /// in the direction of the axis, not the outward normal. First order in dx.
     Neumann(f64),
-    /// Periodic: values wrap around
+    /// Periodic: values wrap around. The end points repeat interior points,
+    /// so the period is (n - 2) * dx.
     Periodic,
 }
 
@@ -58,10 +63,7 @@ pub struct BoundaryPair2D {
 }
 
 impl BoundaryPair2D {
-    pub fn dirichlet_2d(
-        x_left: f64, x_right: f64,
-        y_bottom: f64, y_top: f64,
-    ) -> Self {
+    pub fn dirichlet_2d(x_left: f64, x_right: f64, y_bottom: f64, y_top: f64) -> Self {
         Self {
             x: BoundaryPair1D::dirichlet(x_left, x_right),
             y: BoundaryPair1D::dirichlet(y_bottom, y_top),
@@ -82,6 +84,9 @@ impl BoundaryPair2D {
 pub fn apply_bc_1d(u: &[f64], dx: f64, bc: &BoundaryPair1D) -> Vec<f64> {
     let n = u.len();
     let mut full = vec![0.0; n + 2];
+    if n == 0 {
+        return full;
+    }
     full[1..=n].copy_from_slice(u);
 
     match &bc.left {
@@ -103,7 +108,10 @@ pub fn apply_bc_1d(u: &[f64], dx: f64, bc: &BoundaryPair1D) -> Vec<f64> {
 /// `u` is ny x nx (interior). Returns (ny+2) x (nx+2) including boundaries.
 pub fn apply_bc_2d(u: &[Vec<f64>], dx: f64, dy: f64, bc: &BoundaryPair2D) -> Vec<Vec<f64>> {
     let ny = u.len();
-    let nx = u[0].len();
+    let nx = u.first().map_or(0, Vec::len);
+    if nx == 0 || u.iter().any(|row| row.len() != nx) {
+        return Vec::new();
+    }
     let mut full = vec![vec![0.0; nx + 2]; ny + 2];
 
     for i in 0..ny {
@@ -146,7 +154,10 @@ pub fn apply_bc_2d(u: &[Vec<f64>], dx: f64, dy: f64, bc: &BoundaryPair2D) -> Vec
 /// Apply 2D boundary conditions in-place (for solvers that mutate the grid directly).
 pub fn apply_bc_2d_mut(u: &mut [Vec<f64>], dx: f64, dy: f64, bc: &BoundaryPair2D) {
     let ny = u.len();
-    let nx = u[0].len();
+    let nx = u.first().map_or(0, Vec::len);
+    if ny < 2 || nx < 2 || u.iter().any(|row| row.len() != nx) {
+        return; // too small or ragged: nothing sensible to set
+    }
 
     // x-boundaries
     for i in 0..ny {
@@ -180,6 +191,9 @@ pub fn apply_bc_2d_mut(u: &mut [Vec<f64>], dx: f64, dy: f64, bc: &BoundaryPair2D
 /// Compute boundary enforcement residual (should be ~0 for correctly applied BCs).
 pub fn bc_residual_1d(u_full: &[f64], dx: f64, bc: &BoundaryPair1D) -> (f64, f64) {
     let n = u_full.len();
+    if n < 2 {
+        return (f64::NAN, f64::NAN);
+    }
     let left_res = match &bc.left {
         BoundaryCondition::Dirichlet(val) => (u_full[0] - val).abs(),
         BoundaryCondition::Neumann(flux) => ((u_full[1] - u_full[0]) / dx - flux).abs(),

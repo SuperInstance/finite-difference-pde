@@ -1,10 +1,11 @@
 [package]
 name = "finite-difference-pde"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 repository = "https://github.com/SuperInstance/finite-difference-pde"
 description = "Finite difference PDE solvers in Rust — heat equation, wave equation, Poisson, advection-diffusion with boundary conditions"
+exclude = ["AGENT.md", "memory/", "CLAUDE.md", "target/"]
 
 [dependencies]
 nalgebra = "0.33"
