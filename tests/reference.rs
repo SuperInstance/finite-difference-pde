@@ -52,7 +52,7 @@ fn steady_states_with_non_zero_boundaries_stay_exact() {
                 0.05
             };
             // From zero the solution must settle on a + b x.
-            let u = s.solve_final(&vec![0.0; 11], dt, 4000).unwrap();
+            let u = s.solve_final(&[0.0; 11], dt, 4000).unwrap();
             assert!(
                 max_err(&u, |i| a + b * x(i)) < 1e-8,
                 "{method:?} {bc:?} {u:?}"
