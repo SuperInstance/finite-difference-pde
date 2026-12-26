@@ -8,9 +8,13 @@ pub struct ErrorAnalysis;
 impl ErrorAnalysis {
     /// L2 (root mean square) error norm.
     pub fn l2_error(numerical: &[f64], exact: &[f64], dx: f64) -> f64 {
-        assert_eq!(numerical.len(), exact.len());
+        if numerical.len() != exact.len() {
+            return f64::NAN;
+        }
         let n = numerical.len();
-        let sum: f64 = numerical.iter().zip(exact.iter())
+        let sum: f64 = numerical
+            .iter()
+            .zip(exact.iter())
             .map(|(a, b)| (a - b).powi(2))
             .sum();
         (sum * dx / (n as f64 * dx)).sqrt()
@@ -18,14 +22,21 @@ impl ErrorAnalysis {
 
     /// L∞ (maximum) error norm.
     pub fn linf_error(numerical: &[f64], exact: &[f64]) -> f64 {
-        numerical.iter().zip(exact.iter())
+        if numerical.len() != exact.len() {
+            return f64::NAN;
+        }
+        numerical
+            .iter()
+            .zip(exact.iter())
             .map(|(a, b)| (a - b).abs())
-            .fold(0.0f64, f64::max)
+            .fold(0.0f64, |m, e| if e.is_nan() || e > m { e } else { m })
     }
 
     /// L1 error norm.
     pub fn l1_error(numerical: &[f64], exact: &[f64], dx: f64) -> f64 {
-        let sum: f64 = numerical.iter().zip(exact.iter())
+        let sum: f64 = numerical
+            .iter()
+            .zip(exact.iter())
             .map(|(a, b)| (a - b).abs())
             .sum();
         sum * dx
@@ -34,8 +45,10 @@ impl ErrorAnalysis {
     /// Compute convergence order from a series of errors on successively refined grids.
     /// Returns the estimated order: log2(e_coarse / e_fine).
     pub fn convergence_order(errors: &[f64]) -> f64 {
-        assert!(errors.len() >= 2);
         let n = errors.len();
+        if n < 2 {
+            return f64::NAN;
+        }
         if errors[n - 1] <= 0.0 || errors[n - 2] <= 0.0 {
             return f64::NAN;
         }
@@ -55,7 +68,9 @@ impl ErrorAnalysis {
         let sum_lhle: f64 = lh.iter().zip(le.iter()).map(|(h, e)| h * e).sum();
 
         let denom = n * sum_lh2 - sum_lh * sum_lh;
-        if denom.abs() < 1e-30 { return f64::NAN; }
+        if denom.abs() < 1e-30 {
+            return f64::NAN;
+        }
 
         let slope = (n * sum_lhle - sum_lh * sum_le) / denom;
         slope.abs()
@@ -72,7 +87,8 @@ impl ErrorAnalysis {
     pub fn richardson_extrapolation(u_h: &[f64], u_h2: &[f64], order: f64) -> Vec<f64> {
         // Extrapolated = u_h2 + (u_h2 - u_h) / (2^order - 1)
         let factor = 1.0 / (2.0_f64.powf(order) - 1.0);
-        u_h2.iter().zip(u_h.iter())
+        u_h2.iter()
+            .zip(u_h.iter())
             .map(|(fine, coarse)| fine + factor * (fine - coarse))
             .collect()
     }
@@ -80,7 +96,8 @@ impl ErrorAnalysis {
     /// Compute error estimate using Richardson extrapolation.
     pub fn richardson_error_estimate(u_h: &[f64], u_h2: &[f64], order: f64) -> Vec<f64> {
         let factor = 1.0 / (2.0_f64.powf(order) - 1.0);
-        u_h2.iter().zip(u_h.iter())
+        u_h2.iter()
+            .zip(u_h.iter())
             .map(|(fine, coarse)| (factor * (fine - coarse)).abs())
             .collect()
     }
@@ -98,13 +115,17 @@ impl ErrorAnalysis {
         solver_fn: &dyn Fn(usize) -> (Grid1D, Vec<f64>),
         exact_fn: &dyn Fn(f64) -> f64,
     ) -> Vec<(usize, f64, f64)> {
-        n_values.iter().map(|&n| {
-            let (grid, sol) = solver_fn(n);
-            let exact: Vec<f64> = (0..n).map(|i| exact_fn(grid.x(i))).collect();
-            let l2 = (0..n).map(|i| (sol[i] - exact[i]).powi(2)).sum::<f64>().sqrt();
-            let linf = Self::linf_error(&sol, &exact);
-            (n, l2, linf)
-        }).collect()
+        n_values
+            .iter()
+            .map(|&n| {
+                let (grid, sol) = solver_fn(n);
+                let exact: Vec<f64> = (0..n).map(|i| exact_fn(grid.x(i))).collect();
+                // Root mean square, so the observed order does not depend on n.
+                let l2 = Self::l2_error(&sol, &exact, grid.dx);
+                let linf = Self::linf_error(&sol, &exact);
+                (n, l2, linf)
+            })
+            .collect()
     }
 }
 
@@ -155,7 +176,7 @@ mod tests {
     #[test]
     fn test_convergence_order_regression() {
         let pairs = vec![
-            (0.1, 0.01),   // h=0.1, err=0.01
+            (0.1, 0.01),    // h=0.1, err=0.01
             (0.05, 0.0025), // h=0.05, err=0.0025 (order 2)
             (0.025, 0.000625),
         ];
@@ -219,7 +240,9 @@ mod tests {
             &|n| {
                 let grid = Grid1D::new(0.0, 1.0, n);
                 // Approximate sin(pi*x) with O(h^2) error by using the FD Laplacian
-                let sol: Vec<f64> = (0..n).map(|i| (std::f64::consts::PI * grid.x(i)).sin() + 0.01 * grid.dx * grid.dx).collect();
+                let sol: Vec<f64> = (0..n)
+                    .map(|i| (std::f64::consts::PI * grid.x(i)).sin() + 0.01 * grid.dx * grid.dx)
+                    .collect();
                 (grid, sol)
             },
             &|x| (std::f64::consts::PI * x).sin(),

@@ -1,5 +1,8 @@
 //! Finite difference grids and operators.
 
+// Stencils read neighbours, so indices are clearer than iterators.
+#![allow(clippy::needless_range_loop)]
+
 use serde::{Deserialize, Serialize};
 
 /// 1D uniform grid.
@@ -13,9 +16,18 @@ pub struct Grid1D {
 
 impl Grid1D {
     pub fn new(x_min: f64, x_max: f64, n: usize) -> Self {
-        assert!(n >= 2, "Grid must have at least 2 points");
-        let dx = (x_max - x_min) / (n - 1) as f64;
-        Self { n, dx, x_min, x_max }
+        // Fewer than 2 points gives a NaN spacing, which every solver refuses.
+        let dx = if n < 2 {
+            f64::NAN
+        } else {
+            (x_max - x_min) / (n - 1) as f64
+        };
+        Self {
+            n,
+            dx,
+            x_min,
+            x_max,
+        }
     }
 
     /// Interior points (excludes boundaries).
@@ -28,7 +40,7 @@ impl Grid1D {
     }
 
     pub fn interior_points(&self) -> Vec<f64> {
-        (1..self.n - 1).map(|i| self.x(i)).collect()
+        (1..self.n.saturating_sub(1)).map(|i| self.x(i)).collect()
     }
 
     pub fn all_points(&self) -> Vec<f64> {
@@ -51,27 +63,53 @@ pub struct Grid2D {
 
 impl Grid2D {
     pub fn new(x_min: f64, x_max: f64, nx: usize, y_min: f64, y_max: f64, ny: usize) -> Self {
-        assert!(nx >= 2 && ny >= 2);
-        let dx = (x_max - x_min) / (nx - 1) as f64;
-        let dy = (y_max - y_min) / (ny - 1) as f64;
-        Self { nx, ny, dx, dy, x_min, x_max, y_min, y_max }
+        let step = |a: f64, b: f64, n: usize| {
+            if n < 2 {
+                f64::NAN
+            } else {
+                (b - a) / (n - 1) as f64
+            }
+        };
+        let dx = step(x_min, x_max, nx);
+        let dy = step(y_min, y_max, ny);
+        Self {
+            nx,
+            ny,
+            dx,
+            dy,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+        }
     }
 
-    pub fn interior_nx(&self) -> usize { self.nx.saturating_sub(2) }
-    pub fn interior_ny(&self) -> usize { self.ny.saturating_sub(2) }
+    pub fn interior_nx(&self) -> usize {
+        self.nx.saturating_sub(2)
+    }
+    pub fn interior_ny(&self) -> usize {
+        self.ny.saturating_sub(2)
+    }
 
-    pub fn x(&self, i: usize) -> f64 { self.x_min + i as f64 * self.dx }
-    pub fn y(&self, j: usize) -> f64 { self.y_min + j as f64 * self.dy }
+    pub fn x(&self, i: usize) -> f64 {
+        self.x_min + i as f64 * self.dx
+    }
+    pub fn y(&self, j: usize) -> f64 {
+        self.y_min + j as f64 * self.dy
+    }
 }
 
 /// Finite difference operators on grids.
+/// Input that is too short for a stencil gives NaN, not a panic.
 pub struct FiniteDiff;
 
 impl FiniteDiff {
     /// First derivative using central difference: O(h^2).
     pub fn d1_central(u: &[f64], dx: f64) -> Vec<f64> {
         let n = u.len();
-        assert!(n >= 3);
+        if n < 3 {
+            return vec![f64::NAN; n];
+        }
         let mut du = vec![0.0; n];
         for i in 1..n - 1 {
             du[i] = (u[i + 1] - u[i - 1]) / (2.0 * dx);
@@ -85,7 +123,9 @@ impl FiniteDiff {
     /// First derivative using forward difference: O(h).
     pub fn d1_forward(u: &[f64], dx: f64) -> Vec<f64> {
         let n = u.len();
-        assert!(n >= 2);
+        if n < 2 {
+            return vec![f64::NAN; n];
+        }
         let mut du = vec![0.0; n];
         for i in 0..n - 1 {
             du[i] = (u[i + 1] - u[i]) / dx;
@@ -97,7 +137,9 @@ impl FiniteDiff {
     /// First derivative using backward difference: O(h).
     pub fn d1_backward(u: &[f64], dx: f64) -> Vec<f64> {
         let n = u.len();
-        assert!(n >= 2);
+        if n < 2 {
+            return vec![f64::NAN; n];
+        }
         let mut du = vec![0.0; n];
         for i in 1..n {
             du[i] = (u[i] - u[i - 1]) / dx;
@@ -109,7 +151,9 @@ impl FiniteDiff {
     /// Second derivative using central difference: O(h^2).
     pub fn d2_central(u: &[f64], dx: f64) -> Vec<f64> {
         let n = u.len();
-        assert!(n >= 3);
+        if n < 3 {
+            return vec![f64::NAN; n];
+        }
         let mut d2u = vec![0.0; n];
         for i in 1..n - 1 {
             d2u[i] = (u[i + 1] - 2.0 * u[i] + u[i - 1]) / (dx * dx);
@@ -120,7 +164,10 @@ impl FiniteDiff {
     /// Laplacian on a 2D grid: O(h^2) central differences.
     pub fn laplacian_2d(u: &[Vec<f64>], dx: f64, dy: f64) -> Vec<Vec<f64>> {
         let ny = u.len();
-        let nx = u[0].len();
+        let nx = u.first().map_or(0, Vec::len);
+        if ny < 3 || nx < 3 || u.iter().any(|row| row.len() != nx) {
+            return u.iter().map(|row| vec![f64::NAN; row.len()]).collect();
+        }
         let mut lap = vec![vec![0.0; nx]; ny];
         for i in 1..ny - 1 {
             for j in 1..nx - 1 {
@@ -135,7 +182,9 @@ impl FiniteDiff {
     /// Fourth-order central second derivative: O(h^4).
     pub fn d2_central_4th(u: &[f64], dx: f64) -> Vec<f64> {
         let n = u.len();
-        assert!(n >= 5);
+        if n < 5 {
+            return vec![f64::NAN; n];
+        }
         let mut d2u = vec![0.0; n];
         let dx2 = dx * dx;
         for i in 2..n - 2 {
@@ -148,15 +197,22 @@ impl FiniteDiff {
     /// Truncation error estimate for second-order central d2.
     pub fn truncation_error_d2(u_exact_fn: &dyn Fn(f64) -> f64, x: &[f64], dx: f64) -> f64 {
         let n = x.len();
-        if n < 3 { return f64::NAN; }
+        if n < 3 {
+            return f64::NAN;
+        }
         let mut max_err = 0.0f64;
         for i in 1..n - 1 {
-            let _numerical = (u_exact_fn(x[i] + dx) - 2.0 * u_exact_fn(x[i]) + u_exact_fn(x[i] - dx)) / (dx * dx);
+            let _numerical = (u_exact_fn(x[i] + dx) - 2.0 * u_exact_fn(x[i])
+                + u_exact_fn(x[i] - dx))
+                / (dx * dx);
             // Approximate 4th derivative for truncation
             if i >= 1 && i < n - 1 {
                 let h = dx;
-                let fourth = (u_exact_fn(x[i] + 2.0*h) - 4.0*u_exact_fn(x[i]+h) + 6.0*u_exact_fn(x[i])
-                    - 4.0*u_exact_fn(x[i]-h) + u_exact_fn(x[i]-2.0*h)) / (h*h*h*h);
+                let fourth = (u_exact_fn(x[i] + 2.0 * h) - 4.0 * u_exact_fn(x[i] + h)
+                    + 6.0 * u_exact_fn(x[i])
+                    - 4.0 * u_exact_fn(x[i] - h)
+                    + u_exact_fn(x[i] - 2.0 * h))
+                    / (h * h * h * h);
                 let trunc = (dx * dx / 12.0 * fourth).abs();
                 max_err = max_err.max(trunc);
             }

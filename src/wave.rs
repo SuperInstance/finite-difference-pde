@@ -1,8 +1,12 @@
 //! Wave equation solver: u_tt = c² u_xx
 //!
-//! Supports leapfrog (central in time) and Lax-Wendroff schemes.
+//! Leapfrog (central in time and space). Lax-Wendroff is not implemented.
 
-use crate::boundary::{BoundaryCondition, BoundaryPair1D};
+// Stencils read neighbours, so indices are clearer than iterators.
+#![allow(clippy::needless_range_loop)]
+
+use crate::boundary::BoundaryPair1D;
+use crate::error::{check_bc, check_run, require, set_ends, PdeError};
 use crate::finite_diff::Grid1D;
 
 /// Wave equation solver methods.
@@ -10,7 +14,7 @@ use crate::finite_diff::Grid1D;
 pub enum WaveMethod {
     /// Leapfrog / central differences in both time and space
     Leapfrog,
-    /// Lax-Wendroff second-order scheme
+    /// Not implemented: solving with it returns `PdeError::Unsupported`.
     LaxWendroff,
 }
 
@@ -23,7 +27,12 @@ pub struct WaveSolver {
 
 impl WaveSolver {
     pub fn new(grid: Grid1D, c: f64, bc: BoundaryPair1D, method: WaveMethod) -> Self {
-        Self { grid, c, bc, method }
+        Self {
+            grid,
+            c,
+            bc,
+            method,
+        }
     }
 
     /// CFL number: c Δt / Δx
@@ -44,119 +53,92 @@ impl WaveSolver {
     /// Solve the wave equation.
     /// `u0` is the initial displacement (n points including boundaries).
     /// `v0` is the initial velocity (n points).
-    /// Returns history of (time_step, displacement).
-    pub fn solve(&self, u0: &[f64], v0: &[f64], dt: f64, n_steps: usize) -> Vec<Vec<f64>> {
-        match self.method {
-            WaveMethod::Leapfrog => self.solve_leapfrog(u0, v0, dt, n_steps),
-            WaveMethod::LaxWendroff => self.solve_lax_wendroff(u0, v0, dt, n_steps),
-        }
+    /// Returns n_steps + 1 displacements.
+    pub fn solve(
+        &self,
+        u0: &[f64],
+        v0: &[f64],
+        dt: f64,
+        n_steps: usize,
+    ) -> Result<Vec<Vec<f64>>, PdeError> {
+        let mut history = Vec::new();
+        self.run(u0, v0, dt, n_steps, true, |u| history.push(u.to_vec()))?;
+        Ok(history)
     }
 
-    pub fn solve_final(&self, u0: &[f64], v0: &[f64], dt: f64, n_steps: usize) -> Vec<f64> {
-        self.solve(u0, v0, dt, n_steps).into_iter().last().unwrap_or_else(|| u0.to_vec())
+    /// Solve and return only the final displacement.
+    pub fn solve_final(
+        &self,
+        u0: &[f64],
+        v0: &[f64],
+        dt: f64,
+        n_steps: usize,
+    ) -> Result<Vec<f64>, PdeError> {
+        self.run(u0, v0, dt, n_steps, false, |_| {})
     }
 
-    fn apply_bc(&self, u: &mut [f64]) {
-        let n = u.len();
-        match &self.bc.left {
-            BoundaryCondition::Dirichlet(v) => u[0] = *v,
-            BoundaryCondition::Neumann(f) => u[0] = u[1] - self.grid.dx * f,
-            BoundaryCondition::Periodic => u[0] = u[n - 2],
+    fn run(
+        &self,
+        u0: &[f64],
+        v0: &[f64],
+        dt: f64,
+        n_steps: usize,
+        keep: bool,
+        mut record: impl FnMut(&[f64]),
+    ) -> Result<Vec<f64>, PdeError> {
+        if self.method == WaveMethod::LaxWendroff {
+            return Err(PdeError::Unsupported(
+                "Lax-Wendroff for the wave equation; use Leapfrog",
+            ));
         }
-        match &self.bc.right {
-            BoundaryCondition::Dirichlet(v) => u[n - 1] = *v,
-            BoundaryCondition::Neumann(f) => u[n - 1] = u[n - 2] + self.grid.dx * f,
-            BoundaryCondition::Periodic => u[n - 1] = u[1],
+        require(
+            self.c.is_finite() && self.c > 0.0,
+            "wave speed must be positive",
+        )?;
+        check_bc(&self.bc)?;
+        let n = self.grid.n;
+        check_run(n, self.grid.dx, u0, dt, self.max_stable_dt(), n_steps, keep)?;
+        require(
+            v0.len() == n && v0.iter().all(|x| x.is_finite()),
+            "bad initial velocity",
+        )?;
+        let (dx, r) = (self.grid.dx, self.cfl(dt));
+
+        record(u0);
+        if n_steps == 0 {
+            return Ok(u0.to_vec());
         }
-    }
-
-    fn solve_leapfrog(&self, u0: &[f64], v0: &[f64], dt: f64, n_steps: usize) -> Vec<Vec<f64>> {
-        let r = self.cfl(dt);
-        let n = u0.len();
-        assert_eq!(u0.len(), n);
-        assert_eq!(v0.len(), n);
-
-        // First step using Taylor expansion: u^1 = u^0 + dt*v^0 + 0.5*dt²*c²*u_xx^0
-        let mut u_prev = u0.to_vec();
-        let mut u_curr = vec![0.0; n];
+        let mut prev = u0.to_vec();
+        set_ends(&mut prev, dx, &self.bc);
+        // First step by Taylor expansion: u + dt v + dt^2 c^2 u_xx / 2.
+        let mut curr = vec![0.0; n];
         for i in 1..n - 1 {
-            let d2u = (u0[i + 1] - 2.0 * u0[i] + u0[i - 1]) / (self.grid.dx * self.grid.dx);
-            u_curr[i] = u0[i] + dt * v0[i] + 0.5 * dt * dt * self.c * self.c * d2u;
+            let d2 = prev[i + 1] - 2.0 * prev[i] + prev[i - 1];
+            curr[i] = prev[i] + dt * v0[i] + 0.5 * r * r * d2;
         }
-        self.apply_bc(&mut u_curr);
-
-        let mut history = vec![u_prev.clone(), u_curr.clone()];
-
+        set_ends(&mut curr, dx, &self.bc);
+        record(&curr);
+        let mut next = vec![0.0; n];
         for _ in 1..n_steps {
-            let mut u_next = vec![0.0; n];
             for i in 1..n - 1 {
-                u_next[i] = 2.0 * u_curr[i] - u_prev[i]
-                    + r * r * (u_curr[i + 1] - 2.0 * u_curr[i] + u_curr[i - 1]);
+                next[i] =
+                    2.0 * curr[i] - prev[i] + r * r * (curr[i + 1] - 2.0 * curr[i] + curr[i - 1]);
             }
-            self.apply_bc(&mut u_next);
-            u_prev = u_curr;
-            u_curr = u_next;
-            history.push(u_curr.clone());
+            set_ends(&mut next, dx, &self.bc);
+            record(&next);
+            std::mem::swap(&mut prev, &mut curr);
+            std::mem::swap(&mut curr, &mut next);
         }
-
-        history
-    }
-
-    fn solve_lax_wendroff(&self, u0: &[f64], v0: &[f64], dt: f64, n_steps: usize) -> Vec<Vec<f64>> {
-        let r = self.cfl(dt);
-        let n = u0.len();
-
-        // Convert (u, v=du/dt) to wave variables (p, q) where
-        // p = u, q = du/dt / c... actually let's just use displacement form
-        // Lax-Wendroff for u_tt = c² u_xx:
-        // u^{n+1}_i = u^n_i + r²/2 * (u^n_{i+1} - 2u^n_i + u^n_{i-1})
-        //             + r²/2 * (u^n_{i+1} - 2u^n_i + u^n_{i-1})
-        // Actually: standard Lax-Wendroff for ut + a*ux = 0
-        // For utt = c² uxx: u^{n+1} = 2u^n - u^{n-1} + r²(u^n_{i+1} - 2u^n_i + u^n_{i-1})
-        // which is identical to leapfrog. So we use the modified version with artificial viscosity.
-
-        // Use Lax-Friedrichs + correction (Lax-Wendroff flavor):
-        // u^{n+1}_i = u^n_i + r²/2*(u^n_{i+1} - 2u^n_i + u^n_{i-1})
-        //           + r²/2*(1-r²)/12 * (u^n_{i+2} - 4u^n_{i+1} + 6u^n_i - 4u^n_{i-1} + u^n_{i-2})
-        // Simplified: just use leapfrog with Lax-Wendroff dissipation
-        // Actually the proper 2nd-order wave Lax-Wendroff:
-        // Use first-order system: w_t + c*w_x = 0 where w = u_t - c*u_x
-        //                           z_t - c*z_x = 0 where z = u_t + c*u_x
-
-        // Simpler approach: leapfrog with numerical dissipation for Lax-Wendroff
-        let mut u_prev = u0.to_vec();
-        let mut u_curr = vec![0.0; n];
-        for i in 1..n - 1 {
-            let d2u = (u0[i + 1] - 2.0 * u0[i] + u0[i - 1]) / (self.grid.dx * self.grid.dx);
-            u_curr[i] = u0[i] + dt * v0[i] + 0.5 * dt * dt * self.c * self.c * d2u;
-        }
-        self.apply_bc(&mut u_curr);
-
-        let mut history = vec![u_prev.clone(), u_curr.clone()];
-
-        let eps_diss = 0.01; // small dissipation for Lax-Wendroff variant
-        for _ in 1..n_steps {
-            let mut u_next = vec![0.0; n];
-            for i in 1..n - 1 {
-                let leapfrog_val = 2.0 * u_curr[i] - u_prev[i]
-                    + r * r * (u_curr[i + 1] - 2.0 * u_curr[i] + u_curr[i - 1]);
-                // Add Lax-Wendroff-type dissipation
-                let diss = eps_diss * (u_curr[i + 1] - 2.0 * u_curr[i] + u_curr[i - 1]);
-                u_next[i] = leapfrog_val + diss;
-            }
-            self.apply_bc(&mut u_next);
-            u_prev = u_curr;
-            u_curr = u_next;
-            history.push(u_curr.clone());
-        }
-
-        history
+        Ok(curr)
     }
 
     /// Compute total energy E = 0.5 * ∫(u_t² + c² u_x²) dx.
     /// Uses u at two time levels to estimate u_t.
     pub fn energy(&self, u_curr: &[f64], u_prev: &[f64], dt: f64) -> f64 {
         let n = u_curr.len();
+        if u_prev.len() != n {
+            return f64::NAN;
+        }
         let dx = self.grid.dx;
         let mut e = 0.0;
         for i in 0..n {
@@ -182,13 +164,20 @@ mod tests {
     }
 
     fn wave_exact_t(x: f64, t: f64, c: f64) -> f64 {
-        -c * std::f64::consts::PI * (c * std::f64::consts::PI * t).sin() * (std::f64::consts::PI * x).sin()
+        -c * std::f64::consts::PI
+            * (c * std::f64::consts::PI * t).sin()
+            * (std::f64::consts::PI * x).sin()
     }
 
     #[test]
     fn test_wave_cfl_stability() {
         let grid = Grid1D::new(0.0, 1.0, 51);
-        let solver = WaveSolver::new(grid, 1.0, BoundaryPair1D::dirichlet(0.0, 0.0), WaveMethod::Leapfrog);
+        let solver = WaveSolver::new(
+            grid,
+            1.0,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            WaveMethod::Leapfrog,
+        );
         assert!(solver.is_stable(0.5 * solver.grid.dx));
         assert!(!solver.is_stable(1.5 * solver.grid.dx));
     }
@@ -199,10 +188,17 @@ mod tests {
         let grid = Grid1D::new(0.0, 1.0, 101);
         let dt = 0.5 * grid.dx / c; // CFL = 0.5
         let u0: Vec<f64> = (0..grid.n).map(|i| wave_exact(grid.x(i), 0.0, c)).collect();
-        let v0: Vec<f64> = (0..grid.n).map(|i| wave_exact_t(grid.x(i), 0.0, c)).collect();
+        let v0: Vec<f64> = (0..grid.n)
+            .map(|i| wave_exact_t(grid.x(i), 0.0, c))
+            .collect();
 
-        let solver = WaveSolver::new(grid, c, BoundaryPair1D::dirichlet(0.0, 0.0), WaveMethod::Leapfrog);
-        let u_final = solver.solve_final(&u0, &v0, dt, 100);
+        let solver = WaveSolver::new(
+            grid,
+            c,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            WaveMethod::Leapfrog,
+        );
+        let u_final = solver.solve_final(&u0, &v0, dt, 100).unwrap();
 
         // Check boundaries remain zero
         assert_relative_eq!(u_final[0], 0.0, epsilon = 1e-10);
@@ -214,11 +210,18 @@ mod tests {
         let c = 1.0;
         let grid = Grid1D::new(0.0, 1.0, 51);
         let dt = 0.8 * grid.dx / c;
-        let u0: Vec<f64> = (0..grid.n).map(|i| (std::f64::consts::PI * grid.x(i)).sin()).collect();
+        let u0: Vec<f64> = (0..grid.n)
+            .map(|i| (std::f64::consts::PI * grid.x(i)).sin())
+            .collect();
         let v0 = vec![0.0; grid.n];
 
-        let solver = WaveSolver::new(grid, c, BoundaryPair1D::dirichlet(0.0, 0.0), WaveMethod::Leapfrog);
-        let history = solver.solve(&u0, &v0, dt, 50);
+        let solver = WaveSolver::new(
+            grid,
+            c,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            WaveMethod::Leapfrog,
+        );
+        let history = solver.solve(&u0, &v0, dt, 50).unwrap();
 
         let e0 = solver.energy(&history[1], &history[0], dt);
         let ef = solver.energy(&history[50], &history[49], dt);
@@ -235,7 +238,7 @@ mod tests {
         let v0: Vec<f64> = (0..grid.n).map(|i| -c * (grid.x(i)).cos()).collect();
 
         let solver = WaveSolver::new(grid, c, BoundaryPair1D::periodic(), WaveMethod::Leapfrog);
-        let u_final = solver.solve_final(&u0, &v0, dt, 50);
+        let u_final = solver.solve_final(&u0, &v0, dt, 50).unwrap();
 
         // After time T, wave has shifted. Check it's still reasonable
         let max_amp = u_final.iter().cloned().fold(f64::NAN, f64::max).abs();
@@ -245,7 +248,12 @@ mod tests {
     #[test]
     fn test_wave_max_stable_dt() {
         let grid = Grid1D::new(0.0, 1.0, 21);
-        let solver = WaveSolver::new(grid, 1.0, BoundaryPair1D::dirichlet(0.0, 0.0), WaveMethod::Leapfrog);
+        let solver = WaveSolver::new(
+            grid,
+            1.0,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            WaveMethod::Leapfrog,
+        );
         let dt_max = solver.max_stable_dt();
         assert!(solver.is_stable(dt_max));
     }
@@ -255,14 +263,20 @@ mod tests {
         let c = 1.0;
         let grid = Grid1D::new(0.0, 1.0, 51);
         let dt = 0.5 * grid.dx / c;
-        let u0: Vec<f64> = (0..grid.n).map(|i| (std::f64::consts::PI * grid.x(i)).sin()).collect();
+        let u0: Vec<f64> = (0..grid.n)
+            .map(|i| (std::f64::consts::PI * grid.x(i)).sin())
+            .collect();
         let v0 = vec![0.0; grid.n];
 
-        let solver = WaveSolver::new(grid, c, BoundaryPair1D::dirichlet(0.0, 0.0), WaveMethod::LaxWendroff);
-        let u_final = solver.solve_final(&u0, &v0, dt, 50);
-
-        assert_relative_eq!(u_final[0], 0.0, epsilon = 1e-10);
-        assert_relative_eq!(u_final[u_final.len() - 1], 0.0, epsilon = 1e-10);
+        let solver = WaveSolver::new(
+            grid,
+            c,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            WaveMethod::LaxWendroff,
+        );
+        // The old scheme was not Lax-Wendroff and grew without bound; it is refused now.
+        let result = solver.solve_final(&u0, &v0, dt, 50);
+        assert!(matches!(result, Err(crate::PdeError::Unsupported(_))));
     }
 
     #[test]
@@ -273,10 +287,17 @@ mod tests {
         let t_final = dt * 50.0;
         let x_vals: Vec<f64> = (0..grid.n).map(|i| grid.x(i)).collect();
         let u0: Vec<f64> = (0..grid.n).map(|i| wave_exact(x_vals[i], 0.0, c)).collect();
-        let v0: Vec<f64> = (0..grid.n).map(|i| wave_exact_t(x_vals[i], 0.0, c)).collect();
+        let v0: Vec<f64> = (0..grid.n)
+            .map(|i| wave_exact_t(x_vals[i], 0.0, c))
+            .collect();
 
-        let solver = WaveSolver::new(grid, c, BoundaryPair1D::dirichlet(0.0, 0.0), WaveMethod::Leapfrog);
-        let u_final = solver.solve_final(&u0, &v0, dt, 50);
+        let solver = WaveSolver::new(
+            grid,
+            c,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            WaveMethod::Leapfrog,
+        );
+        let u_final = solver.solve_final(&u0, &v0, dt, 50).unwrap();
 
         let mut max_err = 0.0_f64;
         for i in 0..solver.grid.n {
@@ -298,10 +319,17 @@ mod tests {
             let n_steps = 50;
             let t_final = dt * n_steps as f64;
             let u0: Vec<f64> = (0..grid.n).map(|i| wave_exact(grid.x(i), 0.0, c)).collect();
-            let v0: Vec<f64> = (0..grid.n).map(|i| wave_exact_t(grid.x(i), 0.0, c)).collect();
+            let v0: Vec<f64> = (0..grid.n)
+                .map(|i| wave_exact_t(grid.x(i), 0.0, c))
+                .collect();
 
-            let solver = WaveSolver::new(grid, c, BoundaryPair1D::dirichlet(0.0, 0.0), WaveMethod::Leapfrog);
-            let u_final = solver.solve_final(&u0, &v0, dt, n_steps);
+            let solver = WaveSolver::new(
+                grid,
+                c,
+                BoundaryPair1D::dirichlet(0.0, 0.0),
+                WaveMethod::Leapfrog,
+            );
+            let u_final = solver.solve_final(&u0, &v0, dt, n_steps).unwrap();
 
             let mut l2 = 0.0;
             for i in 0..n {
@@ -313,7 +341,11 @@ mod tests {
 
         // Check convergence (order should be >= 1)
         let ratio = errors[0] / errors[1];
-        assert!(ratio > 1.5, "Expected convergence ratio > 1.5, got {}", ratio);
+        assert!(
+            ratio > 1.5,
+            "Expected convergence ratio > 1.5, got {}",
+            ratio
+        );
     }
 
     #[test]
@@ -324,8 +356,13 @@ mod tests {
         let u0 = vec![1.0; grid.n];
         let v0 = vec![0.0; grid.n];
 
-        let solver = WaveSolver::new(grid, c, BoundaryPair1D::neumann(0.0, 0.0), WaveMethod::Leapfrog);
-        let u_final = solver.solve_final(&u0, &v0, dt, 10);
+        let solver = WaveSolver::new(
+            grid,
+            c,
+            BoundaryPair1D::neumann(0.0, 0.0),
+            WaveMethod::Leapfrog,
+        );
+        let u_final = solver.solve_final(&u0, &v0, dt, 10).unwrap();
 
         // Constant with zero Neumann should remain constant
         for v in &u_final {

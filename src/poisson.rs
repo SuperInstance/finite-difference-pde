@@ -2,7 +2,11 @@
 //!
 //! Iterative methods: Jacobi, Gauss-Seidel, SOR.
 
+// Stencils read neighbours, so indices are clearer than iterators.
+#![allow(clippy::needless_range_loop)]
+
 use crate::boundary::{BoundaryCondition, BoundaryPair2D};
+use crate::error::{check_bc, require, PdeError, MAX_POINTS, MAX_WORK};
 use crate::finite_diff::Grid2D;
 
 /// Iterative method for Poisson equation.
@@ -32,36 +36,85 @@ pub struct PoissonSolver {
 
 impl PoissonSolver {
     pub fn new(grid: Grid2D, bc: BoundaryPair2D, method: PoissonMethod) -> Self {
-        Self { grid, bc, method, tol: 1e-8, max_iter: 10_000 }
+        Self {
+            grid,
+            bc,
+            method,
+            tol: 1e-8,
+            max_iter: 10_000,
+        }
     }
 
-    pub fn with_tolerance(mut self, tol: f64) -> Self { self.tol = tol; self }
-    pub fn with_max_iter(mut self, max_iter: usize) -> Self { self.max_iter = max_iter; self }
+    pub fn with_tolerance(mut self, tol: f64) -> Self {
+        self.tol = tol;
+        self
+    }
+    pub fn with_max_iter(mut self, max_iter: usize) -> Self {
+        self.max_iter = max_iter;
+        self
+    }
 
-    /// Optimal SOR parameter for a rectangular grid.
+    /// Optimal SOR parameter for Dirichlet boundaries and dx = dy.
+    /// `nx` and `ny` count all points, boundaries included. NaN below 3.
     pub fn optimal_sor_omega(nx: usize, ny: usize) -> f64 {
-        let rho = ((std::f64::consts::PI / nx as f64).cos())
-            .max((std::f64::consts::PI / ny as f64).cos());
+        if nx < 3 || ny < 3 {
+            return f64::NAN;
+        }
+        let cos = |n: usize| (std::f64::consts::PI / (n - 1) as f64).cos();
+        let rho = 0.5 * (cos(nx) + cos(ny));
         2.0 / (1.0 + (1.0 - rho * rho).sqrt())
     }
 
-    /// Compute spectral radius of Jacobi iteration matrix (for analysis).
+    /// Spectral radius of the Jacobi iteration with Dirichlet boundaries.
     pub fn jacobi_spectral_radius(&self) -> f64 {
-        let cos_x = (std::f64::consts::PI / self.grid.nx as f64).cos();
-        let cos_y = (std::f64::consts::PI / self.grid.ny as f64).cos();
+        if self.grid.nx < 3 || self.grid.ny < 3 {
+            return f64::NAN;
+        }
+        let cos = |n: usize| (std::f64::consts::PI / (n - 1) as f64).cos();
         let dx2 = self.grid.dx * self.grid.dx;
         let dy2 = self.grid.dy * self.grid.dy;
-        (dx2 * cos_x + dy2 * cos_y) / (dx2 + dy2)
+        (dy2 * cos(self.grid.nx) + dx2 * cos(self.grid.ny)) / (dx2 + dy2)
     }
 
     /// Solve -∇²u = f on the interior, with given boundary conditions.
     /// `f` should be ny × nx (full grid including boundaries, boundary values ignored).
-    pub fn solve(&self, f: &[Vec<f64>], u_init: Option<&[Vec<f64>]>) -> PoissonResult {
-        match self.method {
+    pub fn solve(
+        &self,
+        f: &[Vec<f64>],
+        u_init: Option<&[Vec<f64>]>,
+    ) -> Result<PoissonResult, PdeError> {
+        let (nx, ny) = (self.grid.nx, self.grid.ny);
+        check_bc(&self.bc.x)?;
+        check_bc(&self.bc.y)?;
+        require(
+            [self.grid.dx, self.grid.dy]
+                .iter()
+                .all(|h| h.is_finite() && *h > 0.0),
+            "grid spacing must be positive",
+        )?;
+        require(nx >= 3 && ny >= 3 && nx <= MAX_POINTS / ny, "bad grid size")?;
+        let fits = |g: &[Vec<f64>]| {
+            g.len() == ny
+                && g.iter()
+                    .all(|r| r.len() == nx && r.iter().all(|x| x.is_finite()))
+        };
+        require(
+            fits(f) && u_init.is_none_or(fits),
+            "need ny rows of nx finite values",
+        )?;
+        require(
+            self.tol.is_finite() && self.tol > 0.0,
+            "tolerance must be positive",
+        )?;
+        require(self.max_iter <= MAX_WORK / (nx * ny), "max_iter too large")?;
+        Ok(match self.method {
             PoissonMethod::Jacobi => self.solve_jacobi(f, u_init),
             PoissonMethod::GaussSeidel => self.solve_gauss_seidel(f, u_init),
-            PoissonMethod::SOR(omega) => self.solve_sor(f, u_init, omega),
-        }
+            PoissonMethod::SOR(omega) => {
+                require(omega > 0.0 && omega < 2.0, "SOR needs 0 < omega < 2")?;
+                self.solve_sor(f, u_init, omega)
+            }
+        })
     }
 
     fn init_u(&self, u_init: Option<&[Vec<f64>]>) -> Vec<Vec<f64>> {
@@ -84,7 +137,9 @@ impl PoissonSolver {
             }
             match &self.bc.x.right {
                 BoundaryCondition::Dirichlet(v) => u[i][nx - 1] = *v,
-                BoundaryCondition::Neumann(flux) => u[i][nx - 1] = u[i][nx - 2] + self.grid.dx * flux,
+                BoundaryCondition::Neumann(flux) => {
+                    u[i][nx - 1] = u[i][nx - 2] + self.grid.dx * flux
+                }
                 BoundaryCondition::Periodic => u[i][nx - 1] = u[i][1],
             }
         }
@@ -98,7 +153,9 @@ impl PoissonSolver {
             }
             match &self.bc.y.right {
                 BoundaryCondition::Dirichlet(v) => u[ny - 1][j] = *v,
-                BoundaryCondition::Neumann(flux) => u[ny - 1][j] = u[ny - 2][j] + self.grid.dy * flux,
+                BoundaryCondition::Neumann(flux) => {
+                    u[ny - 1][j] = u[ny - 2][j] + self.grid.dy * flux
+                }
                 BoundaryCondition::Periodic => u[ny - 1][j] = u[1][j],
             }
         }
@@ -113,7 +170,10 @@ impl PoissonSolver {
                 let lap = (u[i][j + 1] - 2.0 * u[i][j] + u[i][j - 1]) / dx2
                     + (u[i + 1][j] - 2.0 * u[i][j] + u[i - 1][j]) / dy2;
                 let res = (f[i][j] + lap).abs();
-                max_res = max_res.max(res);
+                // A NaN must not be dropped: it would look converged.
+                if res.is_nan() || res > max_res {
+                    max_res = res;
+                }
             }
         }
         max_res
@@ -141,13 +201,20 @@ impl PoissonSolver {
 
             let res = self.residual(&u, f);
             if res < self.tol {
-                return PoissonResult { u, iterations, final_residual: res, converged: true };
+                return PoissonResult {
+                    u,
+                    iterations,
+                    final_residual: res,
+                    converged: true,
+                };
             }
         }
 
         PoissonResult {
             final_residual: self.residual(&u, f),
-            u, iterations, converged: false,
+            u,
+            iterations,
+            converged: false,
         }
     }
 
@@ -162,8 +229,8 @@ impl PoissonSolver {
         for k in 0..self.max_iter {
             for i in 1..self.grid.ny - 1 {
                 for j in 1..self.grid.nx - 1 {
-                    let lap_neighbors = (u[i][j + 1] + u[i][j - 1]) / dx2
-                        + (u[i + 1][j] + u[i - 1][j]) / dy2;
+                    let lap_neighbors =
+                        (u[i][j + 1] + u[i][j - 1]) / dx2 + (u[i + 1][j] + u[i - 1][j]) / dy2;
                     u[i][j] = (lap_neighbors + f[i][j]) / denom;
                 }
             }
@@ -172,13 +239,20 @@ impl PoissonSolver {
 
             let res = self.residual(&u, f);
             if res < self.tol {
-                return PoissonResult { u, iterations, final_residual: res, converged: true };
+                return PoissonResult {
+                    u,
+                    iterations,
+                    final_residual: res,
+                    converged: true,
+                };
             }
         }
 
         PoissonResult {
             final_residual: self.residual(&u, f),
-            u, iterations, converged: false,
+            u,
+            iterations,
+            converged: false,
         }
     }
 
@@ -193,8 +267,8 @@ impl PoissonSolver {
         for k in 0..self.max_iter {
             for i in 1..self.grid.ny - 1 {
                 for j in 1..self.grid.nx - 1 {
-                    let lap_neighbors = (u[i][j + 1] + u[i][j - 1]) / dx2
-                        + (u[i + 1][j] + u[i - 1][j]) / dy2;
+                    let lap_neighbors =
+                        (u[i][j + 1] + u[i][j - 1]) / dx2 + (u[i + 1][j] + u[i - 1][j]) / dy2;
                     let u_gs = (lap_neighbors + f[i][j]) / denom;
                     u[i][j] = (1.0 - omega) * u[i][j] + omega * u_gs;
                 }
@@ -204,13 +278,20 @@ impl PoissonSolver {
 
             let res = self.residual(&u, f);
             if res < self.tol {
-                return PoissonResult { u, iterations, final_residual: res, converged: true };
+                return PoissonResult {
+                    u,
+                    iterations,
+                    final_residual: res,
+                    converged: true,
+                };
             }
         }
 
         PoissonResult {
             final_residual: self.residual(&u, f),
-            u, iterations, converged: false,
+            u,
+            iterations,
+            converged: false,
         }
     }
 }
@@ -226,20 +307,22 @@ mod tests {
     }
 
     fn f_source(x: f64, y: f64) -> f64 {
-        2.0 * std::f64::consts::PI * std::f64::consts::PI
-            * (std::f64::consts::PI * x).sin() * (std::f64::consts::PI * y).sin()
+        2.0 * std::f64::consts::PI
+            * std::f64::consts::PI
+            * (std::f64::consts::PI * x).sin()
+            * (std::f64::consts::PI * y).sin()
     }
 
     fn make_poisson_test(n: usize, method: PoissonMethod) -> PoissonResult {
         let grid = Grid2D::new(0.0, 1.0, n, 0.0, 1.0, n);
         let bc = BoundaryPair2D::dirichlet_2d(0.0, 0.0, 0.0, 0.0);
 
-        let f: Vec<Vec<f64>> = (0..n).map(|i| {
-            (0..n).map(|j| f_source(grid.x(j), grid.y(i))).collect()
-        }).collect();
+        let f: Vec<Vec<f64>> = (0..n)
+            .map(|i| (0..n).map(|j| f_source(grid.x(j), grid.y(i))).collect())
+            .collect();
 
         let solver = PoissonSolver::new(grid, bc, method).with_tolerance(1e-6);
-        solver.solve(&f, None)
+        solver.solve(&f, None).unwrap()
     }
 
     #[test]
@@ -266,8 +349,12 @@ mod tests {
     fn test_poisson_gs_faster_than_jacobi() {
         let gs = make_poisson_test(31, PoissonMethod::GaussSeidel);
         let jac = make_poisson_test(31, PoissonMethod::Jacobi);
-        assert!(gs.iterations < jac.iterations,
-            "GS ({} iters) should be faster than Jacobi ({} iters)", gs.iterations, jac.iterations);
+        assert!(
+            gs.iterations < jac.iterations,
+            "GS ({} iters) should be faster than Jacobi ({} iters)",
+            gs.iterations,
+            jac.iterations
+        );
     }
 
     #[test]
@@ -275,8 +362,12 @@ mod tests {
         let omega = PoissonSolver::optimal_sor_omega(31, 31);
         let sor = make_poisson_test(31, PoissonMethod::SOR(omega));
         let gs = make_poisson_test(31, PoissonMethod::GaussSeidel);
-        assert!(sor.iterations < gs.iterations,
-            "SOR ({} iters) should be faster than GS ({} iters)", sor.iterations, gs.iterations);
+        assert!(
+            sor.iterations < gs.iterations,
+            "SOR ({} iters) should be faster than GS ({} iters)",
+            sor.iterations,
+            gs.iterations
+        );
     }
 
     #[test]
@@ -298,29 +389,40 @@ mod tests {
 
     #[test]
     fn test_poisson_convergence_order() {
-        let errors: Vec<f64> = [11, 21, 41].iter().map(|&n| {
-            let grid = Grid2D::new(0.0, 1.0, n, 0.0, 1.0, n);
-            let omega = PoissonSolver::optimal_sor_omega(n, n);
-            let result = make_poisson_test(n, PoissonMethod::SOR(omega));
-            let mut l2 = 0.0;
-            for i in 0..n {
-                for j in 0..n {
-                    let err = result.u[i][j] - u_exact(grid.x(j), grid.y(i));
-                    l2 += err * err;
+        let errors: Vec<f64> = [11, 21, 41]
+            .iter()
+            .map(|&n| {
+                let grid = Grid2D::new(0.0, 1.0, n, 0.0, 1.0, n);
+                let omega = PoissonSolver::optimal_sor_omega(n, n);
+                let result = make_poisson_test(n, PoissonMethod::SOR(omega));
+                let mut l2 = 0.0;
+                for i in 0..n {
+                    for j in 0..n {
+                        let err = result.u[i][j] - u_exact(grid.x(j), grid.y(i));
+                        l2 += err * err;
+                    }
                 }
-            }
-            (l2 / (n * n) as f64).sqrt()
-        }).collect();
+                (l2 / (n * n) as f64).sqrt()
+            })
+            .collect();
 
         // Second-order convergence: error should drop by ~4x when n doubles
         let ratio = errors[0] / errors[1];
-        assert!(ratio > 2.5, "Expected convergence ratio > 2.5, got {}", ratio);
+        assert!(
+            ratio > 2.5,
+            "Expected convergence ratio > 2.5, got {}",
+            ratio
+        );
     }
 
     #[test]
     fn test_optimal_sor_omega_range() {
         let omega = PoissonSolver::optimal_sor_omega(21, 21);
-        assert!(omega > 1.0 && omega < 2.0, "SOR omega should be in (1,2), got {}", omega);
+        assert!(
+            omega > 1.0 && omega < 2.0,
+            "SOR omega should be in (1,2), got {}",
+            omega
+        );
     }
 
     #[test]
@@ -334,7 +436,7 @@ mod tests {
         // f = -1 (constant source, Neumann BC → solution has nontrivial structure)
         let f = vec![vec![1.0; n]; n];
         let solver = PoissonSolver::new(grid, bc, PoissonMethod::SOR(1.5)).with_tolerance(1e-4);
-        let result = solver.solve(&f, None);
+        let result = solver.solve(&f, None).unwrap();
         // Should converge (even if slowly)
         assert!(result.iterations > 0);
     }
@@ -346,17 +448,32 @@ mod tests {
         let bc = BoundaryPair2D::periodic_2d();
         let f = vec![vec![0.0; n]; n]; // Laplace with periodic BC
         let solver = PoissonSolver::new(grid, bc, PoissonMethod::Jacobi).with_max_iter(100);
-        let result = solver.solve(&f, None);
+        let result = solver.solve(&f, None).unwrap();
         // With zero source, solution should stay zero
-        let max_val = result.u.iter().flat_map(|r| r.iter().cloned()).fold(0.0f64, f64::max);
-        assert!(max_val < 1e-10, "Zero source with zero init should give zero solution");
+        let max_val = result
+            .u
+            .iter()
+            .flat_map(|r| r.iter().cloned())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_val < 1e-10,
+            "Zero source with zero init should give zero solution"
+        );
     }
 
     #[test]
     fn test_jacobi_spectral_radius() {
         let grid = Grid2D::new(0.0, 1.0, 21, 0.0, 1.0, 21);
-        let solver = PoissonSolver::new(grid, BoundaryPair2D::dirichlet_2d(0.0,0.0,0.0,0.0), PoissonMethod::Jacobi);
+        let solver = PoissonSolver::new(
+            grid,
+            BoundaryPair2D::dirichlet_2d(0.0, 0.0, 0.0, 0.0),
+            PoissonMethod::Jacobi,
+        );
         let rho = solver.jacobi_spectral_radius();
-        assert!(rho > 0.0 && rho < 1.0, "Spectral radius should be in (0,1), got {}", rho);
+        assert!(
+            rho > 0.0 && rho < 1.0,
+            "Spectral radius should be in (0,1), got {}",
+            rho
+        );
     }
 }

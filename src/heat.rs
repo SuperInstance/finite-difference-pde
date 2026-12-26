@@ -2,9 +2,9 @@
 //!
 //! Supports forward Euler (explicit), backward Euler (implicit), and Crank-Nicolson.
 
-use crate::boundary::{BoundaryPair1D, BoundaryCondition};
+use crate::boundary::{BoundaryCondition, BoundaryPair1D};
+use crate::error::{check_bc, check_run, require, set_ends, PdeError};
 use crate::finite_diff::Grid1D;
-use nalgebra::{DMatrix, DVector, LU};
 
 /// Heat equation solver methods.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,7 +24,12 @@ pub struct HeatSolver {
 
 impl HeatSolver {
     pub fn new(grid: Grid1D, alpha: f64, bc: BoundaryPair1D, method: HeatMethod) -> Self {
-        Self { grid, alpha, bc, method }
+        Self {
+            grid,
+            alpha,
+            bc,
+            method,
+        }
     }
 
     /// Stability parameter r = α Δt / Δx²
@@ -47,183 +52,132 @@ impl HeatSolver {
         0.5 * self.grid.dx * self.grid.dx / self.alpha
     }
 
-    /// Solve for n_steps time steps.
-    pub fn solve(&self, u0: &[f64], dt: f64, n_steps: usize) -> Vec<Vec<f64>> {
-        match self.method {
-            HeatMethod::ForwardEuler => self.solve_forward_euler(u0, dt, n_steps),
-            HeatMethod::BackwardEuler => self.solve_backward_euler(u0, dt, n_steps),
-            HeatMethod::CrankNicolson => self.solve_crank_nicolson(u0, dt, n_steps),
-        }
+    /// Solve for n_steps time steps; the result holds n_steps + 1 states.
+    pub fn solve(&self, u0: &[f64], dt: f64, n_steps: usize) -> Result<Vec<Vec<f64>>, PdeError> {
+        let mut history = Vec::new();
+        self.run(u0, dt, n_steps, true, |u| history.push(u.to_vec()))?;
+        Ok(history)
     }
 
     /// Solve for n_steps and return only the final state.
-    pub fn solve_final(&self, u0: &[f64], dt: f64, n_steps: usize) -> Vec<f64> {
-        let history = self.solve(u0, dt, n_steps);
-        history.into_iter().last().unwrap_or_else(|| u0.to_vec())
+    pub fn solve_final(&self, u0: &[f64], dt: f64, n_steps: usize) -> Result<Vec<f64>, PdeError> {
+        self.run(u0, dt, n_steps, false, |_| {})
     }
 
-    fn apply_bc_to_interior(&self, u_full: &mut Vec<f64>) {
-        let n = u_full.len();
+    fn run(
+        &self,
+        u0: &[f64],
+        dt: f64,
+        n_steps: usize,
+        keep: bool,
+        mut record: impl FnMut(&[f64]),
+    ) -> Result<Vec<f64>, PdeError> {
+        require(
+            self.alpha.is_finite() && self.alpha > 0.0,
+            "alpha must be positive",
+        )?;
+        check_bc(&self.bc)?;
+        // theta: the share of the second difference taken at the new time.
+        let (theta, max_dt) = match self.method {
+            HeatMethod::ForwardEuler => (0.0, self.max_stable_dt()),
+            HeatMethod::BackwardEuler => (1.0, f64::INFINITY),
+            HeatMethod::CrankNicolson => (0.5, f64::INFINITY),
+        };
+        check_run(self.grid.n, self.grid.dx, u0, dt, max_dt, n_steps, keep)?;
+        let (dx, r) = (self.grid.dx, self.stability_param(dt));
+        require(r.is_finite(), "alpha * dt / dx^2 overflows")?;
+        let ni = self.grid.interior_n();
+
+        // (I - theta r D2) u_new = u + (1 - theta) r D2 u + boundary terms.
+        let off = -theta * r;
+        let mut diag = vec![1.0 + 2.0 * theta * r; ni];
+        let (mut left, mut right) = (0.0, 0.0);
         match &self.bc.left {
-            BoundaryCondition::Dirichlet(v) => u_full[0] = *v,
-            BoundaryCondition::Neumann(f) => u_full[0] = u_full[1] + self.grid.dx * f,
-            BoundaryCondition::Periodic => u_full[0] = u_full[n - 2],
+            BoundaryCondition::Dirichlet(v) => left = theta * r * v,
+            BoundaryCondition::Neumann(f) => {
+                diag[0] += off;
+                left = -theta * r * dx * f;
+            }
+            BoundaryCondition::Periodic => {}
         }
         match &self.bc.right {
-            BoundaryCondition::Dirichlet(v) => u_full[n - 1] = *v,
-            BoundaryCondition::Neumann(f) => u_full[n - 1] = u_full[n - 2] + self.grid.dx * f,
-            BoundaryCondition::Periodic => u_full[n - 1] = u_full[1],
+            BoundaryCondition::Dirichlet(v) => right = theta * r * v,
+            BoundaryCondition::Neumann(f) => {
+                diag[ni - 1] += off;
+                right = theta * r * dx * f;
+            }
+            BoundaryCondition::Periodic => {}
         }
-    }
+        let periodic = self.bc.left == BoundaryCondition::Periodic;
 
-    fn solve_forward_euler(&self, u0: &[f64], dt: f64, n_steps: usize) -> Vec<Vec<f64>> {
-        let r = self.stability_param(dt);
-        let ni = self.grid.interior_n();
-        assert_eq!(u0.len(), ni + 2, "u0 must have grid.n points including boundaries");
-
+        record(u0);
         let mut u = u0.to_vec();
-        let mut history = vec![u.clone()];
-
+        set_ends(&mut u, dx, &self.bc);
+        if n_steps == 0 {
+            return Ok(u0.to_vec());
+        }
         for _ in 0..n_steps {
-            let mut u_new = u.clone();
-            for i in 1..=ni {
-                u_new[i] = u[i] + r * (u[i + 1] - 2.0 * u[i] + u[i - 1]);
+            let mut b: Vec<f64> = (1..=ni)
+                .map(|i| u[i] + (1.0 - theta) * r * (u[i + 1] - 2.0 * u[i] + u[i - 1]))
+                .collect();
+            b[0] += left;
+            b[ni - 1] += right;
+            if theta > 0.0 {
+                b = if periodic {
+                    cyclic(off, &diag, &b)
+                } else {
+                    thomas(off, &diag, &b)
+                };
             }
-            self.apply_bc_to_interior(&mut u_new);
-            u = u_new;
-            history.push(u.clone());
+            u[1..=ni].copy_from_slice(&b);
+            set_ends(&mut u, dx, &self.bc);
+            record(&u);
         }
-
-        history
+        Ok(u)
     }
+}
 
-    fn solve_backward_euler(&self, u0: &[f64], dt: f64, n_steps: usize) -> Vec<Vec<f64>> {
-        let r = self.stability_param(dt);
-        let ni = self.grid.interior_n();
-
-        // Build (I + r*A) where A is the tridiagonal second-diff matrix
-        let (mat, rhs_bc) = self.build_implicit_system(r, 1.0);
-
-        let mut u = u0.to_vec();
-        let mut history = vec![u.clone()];
-
-        for _ in 0..n_steps {
-            // RHS = u_interior + boundary contributions
-            let mut b = DVector::from_vec(u[1..=ni].to_vec());
-            b += &rhs_bc;
-
-            let lu = LU::new(mat.clone());
-            let sol = lu.solve(&b).expect("Implicit system solve failed");
-
-            for i in 0..ni {
-                u[i + 1] = sol[i];
-            }
-            self.apply_bc_to_interior(&mut u);
-            history.push(u.clone());
-        }
-
-        history
+/// Tridiagonal solve with `off` on both side diagonals (diagonally dominant).
+fn thomas(off: f64, diag: &[f64], b: &[f64]) -> Vec<f64> {
+    let n = b.len();
+    let (mut c, mut x) = (vec![0.0; n], b.to_vec());
+    let mut pivot = diag[0];
+    x[0] /= pivot;
+    for i in 1..n {
+        c[i] = off / pivot;
+        pivot = diag[i] - off * c[i];
+        x[i] = (x[i] - off * x[i - 1]) / pivot;
     }
-
-    fn solve_crank_nicolson(&self, u0: &[f64], dt: f64, n_steps: usize) -> Vec<Vec<f64>> {
-        let r = self.stability_param(dt);
-        let ni = self.grid.interior_n();
-
-        let (mat_lhs, rhs_bc_lhs) = self.build_implicit_system(r / 2.0, 1.0);
-        let (mat_rhs_explicit, rhs_bc_rhs) = self.build_explicit_rhs(r / 2.0);
-
-        let mut u = u0.to_vec();
-        let mut history = vec![u.clone()];
-
-        for _ in 0..n_steps {
-            // RHS side: (I - r/2 * A) * u^n + boundary terms
-            let u_int = DVector::from_vec(u[1..=ni].to_vec());
-            let b = &mat_rhs_explicit * &u_int + &rhs_bc_lhs + &rhs_bc_rhs;
-
-            let lu = LU::new(mat_lhs.clone());
-            let sol = lu.solve(&b).expect("CN system solve failed");
-
-            for i in 0..ni {
-                u[i + 1] = sol[i];
-            }
-            self.apply_bc_to_interior(&mut u);
-            history.push(u.clone());
-        }
-
-        history
+    for i in (0..n - 1).rev() {
+        x[i] -= c[i + 1] * x[i + 1];
     }
+    x
+}
 
-    fn build_implicit_system(&self, r: f64, _weight: f64) -> (DMatrix<f64>, DVector<f64>) {
-        let ni = self.grid.interior_n();
-        let mut mat = DMatrix::identity(ni, ni);
-        let mut bc_vec = DVector::zeros(ni);
-
-        for i in 0..ni {
-            mat[(i, i)] = 1.0 + 2.0 * r;
-            if i > 0 { mat[(i, i - 1)] = -r; }
-            if i < ni - 1 { mat[(i, i + 1)] = -r; }
-        }
-
-        // Boundary contributions
-        match &self.bc.left {
-            BoundaryCondition::Dirichlet(v) => bc_vec[0] += r * v,
-            BoundaryCondition::Neumann(f) => {
-                // Ghost point: u_{-1} = u_1 - dx*f => contribution adjusts
-                mat[(0, 0)] = 1.0 + r; // reduces from 1+2r since u_{-1} ≈ u_1
-                bc_vec[0] += r * self.grid.dx * f;
-            }
-            BoundaryCondition::Periodic => {
-                mat[(0, ni - 1)] = -r;
-            }
-        }
-        match &self.bc.right {
-            BoundaryCondition::Dirichlet(v) => bc_vec[ni - 1] += r * v,
-            BoundaryCondition::Neumann(f) => {
-                mat[(ni - 1, ni - 1)] = 1.0 + r;
-                bc_vec[ni - 1] -= r * self.grid.dx * f;
-            }
-            BoundaryCondition::Periodic => {
-                mat[(ni - 1, 0)] = -r;
-            }
-        }
-
-        (mat, bc_vec)
+/// The same matrix with `off` also in the two corners (Sherman-Morrison).
+fn cyclic(off: f64, diag: &[f64], b: &[f64]) -> Vec<f64> {
+    let n = b.len();
+    if n == 1 {
+        return vec![b[0] / (diag[0] + 2.0 * off)];
     }
-
-    fn build_explicit_rhs(&self, r: f64) -> (DMatrix<f64>, DVector<f64>) {
-        let ni = self.grid.interior_n();
-        let mut mat = DMatrix::identity(ni, ni);
-        let mut bc_vec = DVector::zeros(ni);
-
-        for i in 0..ni {
-            mat[(i, i)] = 1.0 - 2.0 * r;
-            if i > 0 { mat[(i, i - 1)] = r; }
-            if i < ni - 1 { mat[(i, i + 1)] = r; }
-        }
-
-        match &self.bc.left {
-            BoundaryCondition::Dirichlet(v) => bc_vec[0] -= r * v,
-            BoundaryCondition::Neumann(f) => {
-                mat[(0, 0)] = 1.0 - r;
-                bc_vec[0] -= r * self.grid.dx * f;
-            }
-            BoundaryCondition::Periodic => {
-                mat[(0, ni - 1)] = r;
-            }
-        }
-        match &self.bc.right {
-            BoundaryCondition::Dirichlet(v) => bc_vec[ni - 1] -= r * v,
-            BoundaryCondition::Neumann(f) => {
-                mat[(ni - 1, ni - 1)] = 1.0 - r;
-                bc_vec[ni - 1] += r * self.grid.dx * f;
-            }
-            BoundaryCondition::Periodic => {
-                mat[(ni - 1, 0)] = r;
-            }
-        }
-
-        (mat, bc_vec)
+    if n == 2 {
+        let (a, c) = (diag[0], 2.0 * off);
+        let det = a * diag[1] - c * c;
+        return vec![
+            (b[0] * diag[1] - c * b[1]) / det,
+            (a * b[1] - c * b[0]) / det,
+        ];
     }
+    let gamma = -diag[0];
+    let mut d = diag.to_vec();
+    d[0] -= gamma;
+    d[n - 1] -= off * off / gamma;
+    let mut corner = vec![0.0; n];
+    corner[0] = gamma;
+    corner[n - 1] = off;
+    let (x, z) = (thomas(off, &d, b), thomas(off, &d, &corner));
+    let k = (x[0] + off * x[n - 1] / gamma) / (1.0 + z[0] + off * z[n - 1] / gamma);
+    x.iter().zip(z).map(|(x, z)| x - k * z).collect()
 }
 
 #[cfg(test)]
@@ -234,7 +188,8 @@ mod tests {
     /// Manufactured solution: u(x,t) = exp(-α π² t) sin(πx) on [0,1]
     /// with Dirichlet BC u(0,t)=u(1,t)=0.
     fn heat_exact(x: f64, t: f64, alpha: f64) -> f64 {
-        (-alpha * std::f64::consts::PI * std::f64::consts::PI * t).exp() * (std::f64::consts::PI * x).sin()
+        (-alpha * std::f64::consts::PI * std::f64::consts::PI * t).exp()
+            * (std::f64::consts::PI * x).sin()
     }
 
     fn test_convergence(method: HeatMethod, _expected_order: f64) -> f64 {
@@ -256,7 +211,7 @@ mod tests {
             let u0: Vec<f64> = (0..n).map(|i| heat_exact(x_vals[i], 0.0, alpha)).collect();
             let bc = BoundaryPair1D::dirichlet(0.0, 0.0);
             let solver = HeatSolver::new(grid, alpha, bc, method);
-            let u_final = solver.solve_final(&u0, dt, n_steps);
+            let u_final = solver.solve_final(&u0, dt, n_steps).unwrap();
 
             let mut l2_err = 0.0;
             for i in 0..n {
@@ -269,7 +224,9 @@ mod tests {
 
         // Compute convergence order from last pair
         let n1 = errors.len();
-        if n1 < 2 { return 0.0; }
+        if n1 < 2 {
+            return 0.0;
+        }
         let order = (errors[n1 - 2] / errors[n1 - 1]).log2();
         order / 2.0 // dx halves each time, but convergence in dx not dt
     }
@@ -277,7 +234,12 @@ mod tests {
     #[test]
     fn test_heat_forward_euler_stable() {
         let grid = Grid1D::new(0.0, 1.0, 11);
-        let solver = HeatSolver::new(grid, 1.0, BoundaryPair1D::dirichlet(0.0, 0.0), HeatMethod::ForwardEuler);
+        let solver = HeatSolver::new(
+            grid,
+            1.0,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            HeatMethod::ForwardEuler,
+        );
         assert!(solver.is_stable(0.005));
         assert!(!solver.is_stable(0.1));
     }
@@ -285,14 +247,24 @@ mod tests {
     #[test]
     fn test_heat_backward_euler_always_stable() {
         let grid = Grid1D::new(0.0, 1.0, 11);
-        let solver = HeatSolver::new(grid, 1.0, BoundaryPair1D::dirichlet(0.0, 0.0), HeatMethod::BackwardEuler);
+        let solver = HeatSolver::new(
+            grid,
+            1.0,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            HeatMethod::BackwardEuler,
+        );
         assert!(solver.is_stable(100.0));
     }
 
     #[test]
     fn test_heat_cn_always_stable() {
         let grid = Grid1D::new(0.0, 1.0, 11);
-        let solver = HeatSolver::new(grid, 1.0, BoundaryPair1D::dirichlet(0.0, 0.0), HeatMethod::CrankNicolson);
+        let solver = HeatSolver::new(
+            grid,
+            1.0,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            HeatMethod::CrankNicolson,
+        );
         assert!(solver.is_stable(100.0));
     }
 
@@ -302,9 +274,16 @@ mod tests {
         let grid = Grid1D::new(0.0, 1.0, 51);
         let dx = grid.dx;
         let dt = 0.4 * dx * dx / alpha;
-        let u0: Vec<f64> = (0..grid.n).map(|i| heat_exact(grid.x(i), 0.0, alpha)).collect();
-        let solver = HeatSolver::new(grid, alpha, BoundaryPair1D::dirichlet(0.0, 0.0), HeatMethod::ForwardEuler);
-        let u_final = solver.solve_final(&u0, dt, 100);
+        let u0: Vec<f64> = (0..grid.n)
+            .map(|i| heat_exact(grid.x(i), 0.0, alpha))
+            .collect();
+        let solver = HeatSolver::new(
+            grid,
+            alpha,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            HeatMethod::ForwardEuler,
+        );
+        let u_final = solver.solve_final(&u0, dt, 100).unwrap();
 
         // Check boundary values remain 0
         assert_relative_eq!(u_final[0], 0.0, epsilon = 1e-12);
@@ -316,9 +295,16 @@ mod tests {
         let alpha = 0.1;
         let grid = Grid1D::new(0.0, 1.0, 41);
         let dt = 0.01;
-        let u0: Vec<f64> = (0..grid.n).map(|i| (std::f64::consts::PI * grid.x(i)).sin()).collect();
-        let solver = HeatSolver::new(grid, alpha, BoundaryPair1D::dirichlet(0.0, 0.0), HeatMethod::BackwardEuler);
-        let u_final = solver.solve_final(&u0, dt, 50);
+        let u0: Vec<f64> = (0..grid.n)
+            .map(|i| (std::f64::consts::PI * grid.x(i)).sin())
+            .collect();
+        let solver = HeatSolver::new(
+            grid,
+            alpha,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            HeatMethod::BackwardEuler,
+        );
+        let u_final = solver.solve_final(&u0, dt, 50).unwrap();
 
         assert_relative_eq!(u_final[0], 0.0, epsilon = 1e-12);
         assert_relative_eq!(u_final[u_final.len() - 1], 0.0, epsilon = 1e-12);
@@ -333,9 +319,16 @@ mod tests {
         let alpha = 0.1;
         let grid = Grid1D::new(0.0, 1.0, 41);
         let dt = 0.01;
-        let u0: Vec<f64> = (0..grid.n).map(|i| (std::f64::consts::PI * grid.x(i)).sin()).collect();
-        let solver = HeatSolver::new(grid, alpha, BoundaryPair1D::dirichlet(0.0, 0.0), HeatMethod::CrankNicolson);
-        let u_final = solver.solve_final(&u0, dt, 50);
+        let u0: Vec<f64> = (0..grid.n)
+            .map(|i| (std::f64::consts::PI * grid.x(i)).sin())
+            .collect();
+        let solver = HeatSolver::new(
+            grid,
+            alpha,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            HeatMethod::CrankNicolson,
+        );
+        let u_final = solver.solve_final(&u0, dt, 50).unwrap();
 
         assert_relative_eq!(u_final[0], 0.0, epsilon = 1e-12);
         assert_relative_eq!(u_final[u_final.len() - 1], 0.0, epsilon = 1e-12);
@@ -357,7 +350,12 @@ mod tests {
     #[test]
     fn test_heat_max_stable_dt() {
         let grid = Grid1D::new(0.0, 1.0, 11);
-        let solver = HeatSolver::new(grid, 1.0, BoundaryPair1D::dirichlet(0.0, 0.0), HeatMethod::ForwardEuler);
+        let solver = HeatSolver::new(
+            grid,
+            1.0,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            HeatMethod::ForwardEuler,
+        );
         let dt_max = solver.max_stable_dt();
         assert!(solver.is_stable(dt_max));
         assert!(!solver.is_stable(dt_max * 1.01));
@@ -371,10 +369,17 @@ mod tests {
         let dx = grid.dx;
         let dt = 0.4 * dx * dx / alpha;
         let mut u0 = vec![0.0; grid.n];
-        for i in 0..grid.n { u0[i] = 1.0 + 0.2 * (2.0 * std::f64::consts::PI * grid.x(i)).sin(); }
+        for i in 0..grid.n {
+            u0[i] = 1.0 + 0.2 * (2.0 * std::f64::consts::PI * grid.x(i)).sin();
+        }
 
-        let solver = HeatSolver::new(grid, alpha, BoundaryPair1D::periodic(), HeatMethod::ForwardEuler);
-        let u_final = solver.solve_final(&u0, dt, 50);
+        let solver = HeatSolver::new(
+            grid,
+            alpha,
+            BoundaryPair1D::periodic(),
+            HeatMethod::ForwardEuler,
+        );
+        let u_final = solver.solve_final(&u0, dt, 50).unwrap();
 
         let integral_0: f64 = u0.iter().sum::<f64>() * dx;
         let integral_f: f64 = u_final.iter().sum::<f64>() * dx;
@@ -388,11 +393,18 @@ mod tests {
         let grid = Grid1D::new(0.0, 1.0, 21);
         let dx = grid.dx;
         let dt = 0.4 * dx * dx / alpha;
-        let u0: Vec<f64> = (0..grid.n).map(|i| (std::f64::consts::PI * grid.x(i)).sin()).collect();
+        let u0: Vec<f64> = (0..grid.n)
+            .map(|i| (std::f64::consts::PI * grid.x(i)).sin())
+            .collect();
         let max0 = u0.iter().cloned().fold(f64::NAN, f64::max);
 
-        let solver = HeatSolver::new(grid, alpha, BoundaryPair1D::dirichlet(0.0, 0.0), HeatMethod::ForwardEuler);
-        let u_final = solver.solve_final(&u0, dt, 20);
+        let solver = HeatSolver::new(
+            grid,
+            alpha,
+            BoundaryPair1D::dirichlet(0.0, 0.0),
+            HeatMethod::ForwardEuler,
+        );
+        let u_final = solver.solve_final(&u0, dt, 20).unwrap();
         let max_f = u_final.iter().cloned().fold(f64::NAN, f64::max);
 
         assert!(max_f < max0, "Heat should decay: {} >= {}", max_f, max0);
@@ -404,8 +416,13 @@ mod tests {
         let grid = Grid1D::new(0.0, 1.0, 31);
         let dt = 0.01;
         let u0 = vec![1.0; grid.n];
-        let solver = HeatSolver::new(grid, alpha, BoundaryPair1D::neumann(0.0, 0.0), HeatMethod::BackwardEuler);
-        let u_final = solver.solve_final(&u0, dt, 10);
+        let solver = HeatSolver::new(
+            grid,
+            alpha,
+            BoundaryPair1D::neumann(0.0, 0.0),
+            HeatMethod::BackwardEuler,
+        );
+        let u_final = solver.solve_final(&u0, dt, 10).unwrap();
         // With zero Neumann and constant initial, solution stays constant
         for v in &u_final {
             assert_relative_eq!(*v, 1.0, epsilon = 1e-10);
