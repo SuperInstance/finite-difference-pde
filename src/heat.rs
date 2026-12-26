@@ -369,6 +369,7 @@ mod tests {
         let dx = grid.dx;
         let dt = 0.4 * dx * dx / alpha;
         let mut u0 = vec![0.0; grid.n];
+        #[allow(clippy::needless_range_loop)]
         for i in 0..grid.n {
             u0[i] = 1.0 + 0.2 * (2.0 * std::f64::consts::PI * grid.x(i)).sin();
         }

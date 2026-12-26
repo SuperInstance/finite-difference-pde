@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn test_convergence_order_exact() {
         // Simulate second-order convergence: error = C * h^2
-        let errors = vec![0.01, 0.0025, 0.000625]; // h, h/2, h/4 with order 2
+        let errors = [0.01, 0.0025, 0.000625]; // h, h/2, h/4 with order 2
         let order = ErrorAnalysis::convergence_order(&errors[0..2]);
         assert_relative_eq!(order, 2.0, epsilon = 0.01);
     }
