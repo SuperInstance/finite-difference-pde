@@ -16,7 +16,7 @@ Finite difference methods for partial differential equations in pure Rust:
 | **Poisson equation** | Jacobi, Gauss-Seidel, SOR (with optimal ω), 2D elliptic solver |
 | **Advection-diffusion** | Upwind advection + central diffusion, 1D and 2D, CFL/Peclet analysis |
 | **Boundary conditions** | Dirichlet, Neumann, Periodic — composable for 1D and 2D |
-| **Error analysis** | L2/L∞/L1 norms, convergence order, Richardson extrapolation, total variation |
+| **Error analysis** | RMS (`l2_error`), L∞ and L1 error norms, convergence order, Richardson extrapolation, total variation |
 
 Each solver refuses a time step above its stability limit, and input it cannot use, with a `PdeError`.
 A Neumann value is `du/dx` (the derivative along the axis, not the outward normal) and is first order.
@@ -96,7 +96,7 @@ use finite_difference_pde::ErrorAnalysis;
 let (exact, numerical, dx) = ([0.0, 1.0], [0.0, 1.1], 1.0);
 let errors = [0.04, 0.01];
 let (u_h, u_h2) = ([1.0], [1.1]);
-let l2 = ErrorAnalysis::l2_error(&numerical, &exact, dx);
+let rms = ErrorAnalysis::l2_error(&numerical, &exact, dx); // root-mean-square error
 let linf = ErrorAnalysis::linf_error(&numerical, &exact);
 let order = ErrorAnalysis::convergence_order(&errors);
 let improved = ErrorAnalysis::richardson_extrapolation(&u_h, &u_h2, 2.0);
